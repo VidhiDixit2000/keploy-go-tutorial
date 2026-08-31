@@ -1,0 +1,17 @@
+# Running Keploy on a Go App: What the Docs Don't Tell You
+
+Testing the pieces.
+
+<Callout type="gotcha">
+
+The repo ships a `test-set-0` whose mocks are in an older format. On 3.8.2 they fail to unmarshal and take the entire run down with them.
+
+</Callout>
+
+```bash
+sudo -E PATH="$PATH" keploy test -c "./echo-psql-url-shortener" --delay 10 --test-sets test-set-1
+```
+
+<Callout type="warning">
+`PATH=$PATH` without quotes breaks in WSL — Windows paths contain spaces.
+</Callout>
