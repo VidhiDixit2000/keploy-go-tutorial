@@ -1,17 +1,352 @@
-# Running Keploy on a Go App: What the Docs Don't Tell You
+# Running Keploy on a Go App
 
-Testing the pieces.
+Recording real traffic from a Go service and replaying it as tests — on Windows, through WSL.
 
-<Callout type="gotcha">
+## Why Keploy
 
-The repo ships a `test-set-0` whose mocks are in an older format. On 3.8.2 they fail to unmarshal and take the entire run down with them.
+Integration tests for a Go service usually mean keeping a database alive, writing mocks by hand, and updating those mocks every time a schema changes. It's a lot of upkeep for tests that mostly verify things you already know work.
+
+Keploy takes a different approach: it records real traffic once and replays it forever.
+
+When you start a recording, Keploy moves your app to another port and takes the original one for itself, so every request passes through it. At the same time, it attaches an eBPF probe at the kernel level to watch the syscalls your app makes to the database.
+<Terminal tone="blue">
+```
+your curl  →  Keploy (port 8082)  →  app (port 35555)  →  Postgres
+                    ↑                                        ↑
+              records request                      eBPF records this
+              and response                         query and its result
+```
+</Terminal>
+So one recording run captures two things: the HTTP exchange becomes a **test case**, and the database exchange becomes a **mock**.
+
+On the test run, the app starts again — but this time Keploy answers the database calls from those mocks. Postgres never gets touched. No live database, no hand-written mocks, no drift when the schema changes.
+
+Because the probe sits at the kernel level rather than inside your code, you don't import a library or change a line of your app. That's also why Keploy needs `sudo`, and why it only runs on Linux — hence WSL on Windows.
+
+## Prerequisites
+
+For Windows users, Keploy runs three ways: natively, through WSL, or in Docker. This tutorial uses **WSL**.
+
+You'll need WSL2 with Ubuntu, Docker Desktop, and Go.
+
+<Callout type="info">
+
+Version numbers won't line up. The [docs site](https://keploy.io/docs/server/installation/) is on 3.0.0, its screenshots show 3.4.1, and the install script currently gives 3.8.2. Run `keploy --version` and trust that over anything written down — several commands below differ between versions.
 
 </Callout>
 
-```bash
-sudo -E PATH="$PATH" keploy test -c "./echo-psql-url-shortener" --delay 10 --test-sets test-set-1
+This tutorial was written against **3.8.2**.
+
+## Step 1 — Install Keploy
+
+If WSL isn't enabled yet, run this in PowerShell as Administrator:
+
+```powershell
+wsl --install -d Ubuntu-22.04
 ```
 
+Then open your WSL terminal and move to your Linux home directory:
+
+```bash
+cd ~
+```
+
+Install the CLI:
+
+```bash
+curl --silent -O -L https://keploy.io/install.sh && source install.sh
+```
+
+It will ask for your password. Nothing appears as you type — that's normal.
+
+Verify:
+
+```bash
+keploy --version
+```
+
+If yours isn't 3.8.2, some flags below may have changed.
+
+## Step 2 — Log in
+
+```bash
+sudo keploy login
+```
+
+<Callout type="gotcha">
+
+Do this **before** recording anything. The quickstart pages go straight from install to `keploy record`, and without a login that fails with a 401 that never mentions authentication.
+
+</Callout>
+
+Without `sudo`, it fails on a log file it can't write — and the message gives no hint that `sudo` is the fix:
+<Terminal tone="maroon">
+```
+Failed to start the logger for the CLI failed to set the log file permission to 777: chmod keploy-logs.txt: operation not permitted
+```
+</Terminal>
+**The browser won't open inside WSL.** Keploy prints a URL instead:
+
+```
+Opening browser for authentication...
+
+If the browser does not open automatically, please visit:
+https://app.keploy.io/signin/integration/auth?method=code&code=...
+```
+
+Paste it into a Windows browser and it works — but you have sixty seconds. Miss that window and you get:
+<Terminal tone ="maroon">
+```
+authentication timed out after 1 minute; last polling error:
+unexpected status 401: {"error":"invalid or expired code"}
+```
+</Terminal>
 <Callout type="warning">
-`PATH=$PATH` without quotes breaks in WSL — Windows paths contain spaces.
+
+If you don't already have a Keploy account, sixty seconds isn't enough to sign up. Create one at [app.keploy.io](https://app.keploy.io) first, then run `keploy login`.
+
+</Callout>
+
+The timeout message points you at manual login, which skips the browser entirely. Go to **Account → API Keys** in the dashboard, generate a token, and paste it when the CLI prompts you. Keploy's [installation docs](https://keploy.io/docs/server/installation/) cover this flow in full.
+
+One difference: they show the command as `keploy login --manual-login`, but on WSL it needs `sudo` for the same log-file reason as above.
+
+```bash
+sudo keploy login --manual-login
+```
+
+## Step 3 — Get the sample app
+
+```bash
+git clone https://github.com/keploy/samples-go.git && cd samples-go/echo-sql
+go mod download
+```
+
+`go mod download` fetches the libraries this project needs, as listed in `go.mod`.
+
+<Callout type="info">
+
+Clone into your Linux home (`~`), not under `/mnt/c/` — that's your Windows C: drive as WSL sees it. WSL can reach your Windows drives, but through a translation layer that makes file operations noticeably slower.
+
+</Callout>
+
+## Step 4 — Start Postgres
+
+Keploy offers two routes here: run everything in Docker, or run the database in Docker and the app natively. **This tutorial takes the second route** — the app runs directly on WSL, and only Postgres is containerised.
+
+Worth knowing up front, because the two paths differ in several places and mixing them produces confusing failures. The next step is the first of those differences.
+
+```bash
+docker-compose up -d postgres
+```
+
+The project ships a `docker-compose.yml` that defines both the app and the database. Naming `postgres` at the end starts just that one service, and `-d` runs it in the background so you get your terminal back.
+
+Confirm it's running:
+
+```bash
+docker ps
+```
+
+That lists every running container. You should see one for Postgres, with port `5432` mapped. If nothing appears, the database didn't start and the next steps will fail.
+
+## Step 5 — Point the app at localhost
+
+This is the first place the two routes diverge.
+
+The sample ships configured for Docker, where the app and database share a Docker network and the app finds Postgres by name. On the native route the app runs outside Docker, so that name means nothing to it — it has to reach Postgres through the published port on `localhost`.
+
+Open `main.go` and change `host: "postgresDb"` to `host: "localhost"`.
+
+<Callout type="gotcha">
+
+The line number differs depending on where you look: the README says 27, the quickstart says 41, and in the current code it's **47**. Line numbers drift whenever a file changes, so search for the string instead of counting:
+
+```bash
+grep -n "postgresDb" main.go
+```
+
+Or view the top of the file with line numbers:
+
+```bash
+cat -n main.go | head -50
+```
+
+</Callout>
+
+Edit it with `nano main.go`, then confirm the change:
+
+```bash
+git diff main.go
+```
+
+<Callout type="info">
+
+**On the Docker route, skip this step entirely.** The docs mention changing the host there too, but `docker-compose.yml` already sets `container_name: postgresDb` and a matching network alias, so the shipped value resolves correctly. Leave it as it is.
+
+</Callout>
+
+## Step 6 — Build the binary
+
+```bash
+go build -cover
+```
+
+<Callout type="info">
+
+The sample's README uses `go build -cover`; the quickstart docs use `go build -o echo-psql-url-shortener`. Either works — `-o` names the output file explicitly, but Go already names the binary after the module in `go.mod`, so you get `echo-psql-url-shortener` either way. Keep `-cover`; it's what enables coverage reporting later.
+
+</Callout>
+
+This compiles `main.go`, `handler.go`, and every library they import into a single executable.
+
+<Details summary="New to Go? What this step actually does">
+
+If you've come from JavaScript or Python, this step is new. Those languages are interpreted: you ship source, and Node or the Python runtime reads it each time. Go compiles ahead of time into one standalone file that runs on its own — no source, no Go installation needed on the target machine. It's a large part of why Go is popular for backend services and CLI tools; Docker, Kubernetes and Keploy itself are all written in it.
+
+**Why Keploy needs a binary rather than `go run`:** Keploy starts your app as a child process and watches its syscalls through eBPF, so it needs one concrete process to attach to. `go run main.go` would compile to a temporary location and spawn a *second* process to run it — leaving Keploy watching the compiler's wrapper instead of your server.
+
+The `-cover` flag compiles in coverage instrumentation, which lets Keploy report which lines your recorded tests actually exercised.
+
+</Details>
+
+## Step 7 — Record
+
+```bash
+sudo PATH="$PATH" keploy record -c "./echo-psql-url-shortener"
+```
+
+Keploy starts your app, takes over port 8082, and moves the app to another port. From here on, every request you make passes through Keploy on its way in, while the eBPF probe watches the app's database calls on the way out.
+
+<Callout type="warning">
+
+**Quote `$PATH`.** The docs write it as `PATH=$PATH`, unquoted. On WSL that breaks: your inherited Windows PATH contains directories with spaces (`/mnt/c/Program Files/...`), bash splits on them, and `sudo` tries to run `Files/Python311/Scripts/:/mnt/c/Program` as the command.
+
+</Callout>
+
+<Details summary="Why PATH needs to be passed at all">
+
+When you type `keploy`, the shell searches a list of directories in order and runs the first match. That list is `PATH`, and Keploy's installer put the binary in one of them — usually `/usr/local/bin`.
+
+`sudo` deliberately ignores your `PATH` and substitutes a fixed, trusted list called `secure_path`, set in `/etc/sudoers`. The reason is security: if `sudo` inherited your `PATH`, anyone who placed a malicious `keploy` earlier in it would get it executed as root.
+
+`-E` doesn't override this. It preserves most environment variables, but `secure_path` is applied afterwards and specifically wins on `PATH`. That surprises people, which is why both forms of the command exist in the wild.
+
+So if `secure_path` doesn't include `/usr/local/bin`:
+
+```bash
+keploy --version          # works
+sudo keploy --version     # command not found
+```
+
+Same binary, same machine — different list searched. Passing `PATH="$PATH"` says "use mine instead," which is a reasonable trade on your own laptop and less so on a shared server.
+
+Check whether it affects you:
+
+```bash
+echo $PATH
+sudo printenv PATH
+which keploy
+```
+
+</Details>
+
+<Callout type="info">
+
+The README omits `PATH` entirely and the quickstart includes it unquoted. If `sudo keploy` already works on your machine, the short form is fine.
+
+You may also see `preserving the entire environment is not supported, '-E' is ignored` — that's sudoers refusing `-E`. Harmless; the flag simply does nothing, so it's left out here.
+
+</Callout>
+
+### Make some API calls
+
+With recording running, open a second terminal and hit the API. This tutorial uses `curl`; Postman or Hoppscotch work just as well.
+
+```bash
+curl --request POST \
+  --url http://localhost:8082/url \
+  --header 'content-type: application/json' \
+  --data '{"url": "https://github.com"}'
+```
+
+You'll get back a shortened URL:
+
+```json
+{"ts":1788079291093424896,"url":"http://localhost:8082/4KepjkTT"}
+```
+
+Paste that into a browser and it redirects to the original — a second request, captured as a second test case.
+
+Stop recording with `Ctrl+C`, then look at what Keploy wrote:
+
+```bash
+ls -R keploy/
+```
+
+```
+keploy/test-set-1:
+mocks.yaml  tests
+
+keploy/test-set-1/tests:
+get-4kepjktt-1.yaml  post-url-1.yaml
+```
+
+Each API call became a **test case** — the request you sent and the response you got. The Postgres exchanges behind them went into **mocks.yaml**. That pairing is the whole idea: the test cases are what gets replayed, and the mocks are what answers the database calls when it does.
+
+<Callout type="info">
+
+`test-set-0` ships with the repo — it isn't yours. Your recording created `test-set-1`. This matters in the next step.
+
+</Callout>
+
+## Step 8 — Run the tests
+
+```bash
+sudo PATH="$PATH" keploy test -c "./echo-psql-url-shortener" --delay 10 --test-sets test-set-1
+```
+
+`--delay 10` gives the app ten seconds to start before Keploy begins replaying.
+
+<Callout type="gotcha">
+
+**`--test-sets test-set-1` is not optional here.** The quickstart's command omits it, which runs everything — including the `test-set-0` that ships with the repo. Its mocks are in an older format that 3.8.2 can't read, so they fail to unmarshal, the app's database ping gets an EOF, the app exits, and the whole run dies before it ever reaches your tests.
+
+The errors point at an unreachable app and connectivity problems. Neither is the cause. Naming your own test set skips it entirely.
+
+</Callout>
+
+## Step 9 — Read the output
+
+<Terminal tone="blue">
+```
+ <=========================================>
+  COMPLETE TESTRUN SUMMARY.
+        Total tests: 2
+        Total test passed: 2
+        Total test failed: 0
+        Total time taken: "10.09 s"
+ <=========================================>
+```
+</Terminal>
+
+Both requests replayed and matched. The line worth noticing is further up:
+
+<Terminal tone="green">
+```
+IT metrics successfully sent  {"testsRan": 2, "mocksConsumed": 4}
+```
+</Terminal>
+Four mocks consumed. The app pinged the database, created its table, and ran both queries — and Postgres answered none of it. Every one of those calls was served from the recording. That's the entire value proposition visible in a single line: no live database, no hand-written mocks, and the app never knew the difference.
+
+<Callout type="info">
+
+After a fully green run you'll still see a red line:
+<Terminal tone="maroon">
+```
+ERROR  failed to read the test-set report {"reportName": "test-set-0-report", ...}
+```
+</Terminal>
+and a summary that says "across 2 test-set(s)" when only one ran. `--test-sets` filters which tests execute, but the discovery and reporting stages still work from the full list. Cosmetic — your results are correct.
+
 </Callout>

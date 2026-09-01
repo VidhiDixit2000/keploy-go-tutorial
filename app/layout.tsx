@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { ThemeProvider } from "../components/ThemeProvider";
+import { ThemeToggle } from "../components/ThemeToggle";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -22,13 +24,33 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col">
-        <main className="mx-auto max-w-3xl px-6 py-12">
-  <article className="prose prose-slate dark:prose-invert max-w-none">
-    {children}
-  </article>
-        </main>
+        <ThemeProvider>
+          <header className="sticky top-0 z-40 border-b border-gray-200 dark:border-gray-800 bg-[var(--background)]/90 backdrop-blur">
+            <div className="mx-auto max-w-3xl px-6 h-14 flex items-center justify-between">
+              <span className="font-semibold text-sm">
+                Keploy + Go — a walkthrough
+              </span>
+          <ThemeToggle />
+          </div>
+          </header>
+          <main className="mx-auto max-w-3xl px-6 py-12">
+            <article className="prose prose-slate dark:prose-invert max-w-none">
+              {children}
+            </article>
+          </main>
+          <footer className="mt-16 border-t border-gray-200 dark:border-gray-800">
+      <div className="mx-auto max-w-3xl px-6 py-8 text-sm text-gray-600 dark:text-gray-400 flex flex-wrap gap-x-6 gap-y-2 justify-between">
+        <span>Written by Vidhi Dixit · Tested against Keploy 3.8.2</span>
+        <span className="flex gap-4">
+          <a href="https://keploy.io/docs" className="hover:underline">Keploy docs</a>
+          <a href="https://github.com/keploy/samples-go" className="hover:underline">samples-go</a>
+        </span>
+      </div>
+    </footer>
+        </ThemeProvider>
       </body>
     </html>
   );
