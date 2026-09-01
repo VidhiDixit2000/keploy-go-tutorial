@@ -156,11 +156,11 @@ This is the first place the two routes diverge.
 
 The sample ships configured for Docker, where the app and database share a Docker network and the app finds Postgres by name. On the native route the app runs outside Docker, so that name means nothing to it — it has to reach Postgres through the published port on `localhost`.
 
-Open `main.go` and change `host: "postgresDb"` to `host: "localhost"`.
+Open `main.go` and find the Postgres host configuration:.
 
-<Callout type="gotcha">
+<Callout type="info">
 
-The line number differs depending on where you look: the README says 27, the quickstart says 41, and in the current code it's **47**. Line numbers drift whenever a file changes, so search for the string instead of counting:
+Since Line numbers drift whenever a file changes, so search for the string instead of counting:
 
 ```bash
 grep -n "postgresDb" main.go
@@ -310,9 +310,18 @@ sudo PATH="$PATH" keploy test -c "./echo-psql-url-shortener" --delay 10 --test-s
 
 <Callout type="gotcha">
 
-**`--test-sets test-set-1` is not optional here.** The quickstart's command omits it, which runs everything — including the `test-set-0` that ships with the repo. Its mocks are in an older format that 3.8.2 can't read, so they fail to unmarshal, the app's database ping gets an EOF, the app exits, and the whole run dies before it ever reaches your tests.
+**If a test run fails before your recorded test cases execute, check the
+existing test sets and mocks first.** The sample repository may already
+contain test data that has nothing to do with the tests you just recorded.
 
-The errors point at an unreachable app and connectivity problems. Neither is the cause. Naming your own test set skips it entirely.
+**`--test-sets test-set-1` is not optional here.** The quickstart's command
+omits it, which runs everything — including the `test-set-0` that ships with
+the repo. Its mocks are in an older format that 3.8.2 can't read, so they
+fail to unmarshal, the app's database ping gets an EOF, the app exits, and
+the whole run dies before it ever reaches your tests.
+
+The errors point at an unreachable app and connectivity problems. Neither is
+the cause. Naming your own test set skips it entirely.
 
 </Callout>
 
@@ -350,3 +359,12 @@ ERROR  failed to read the test-set report {"reportName": "test-set-0-report", ..
 and a summary that says "across 2 test-set(s)" when only one ran. `--test-sets` filters which tests execute, but the discovery and reporting stages still work from the full list. Cosmetic — your results are correct.
 
 </Callout>
+
+## Where this fits
+
+For me, Keploy is most useful when you already have a working service and
+want regression coverage without maintaining a large set of database mocks by
+hand. The recorded traffic gives you a practical starting point, but it
+doesn't replace deliberately testing paths you haven't exercised — if you
+never send a request through a particular part of the application, Keploy
+can't record a test for it.
